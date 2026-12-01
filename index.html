@@ -830,6 +830,59 @@ function loadScript(src) {
   });
 }
 
+/* Firebase 는 빈 배열·빈 객체·null 을 저장하지 않고, 구멍 난 배열은 객체로 돌려준다.
+   (예: placement [null,null,null,null] → 필드가 통째로 사라짐)
+   읽을 때마다 원래 모양으로 되돌려야 화면이 멈추지 않는다. */
+function arrOf(v) {
+  if (Array.isArray(v)) return v.filter(function (x) { return x != null; });
+  if (v && typeof v === "object")
+    return Object.keys(v).sort(function (a, b) { return a - b; })
+      .map(function (k) { return v[k]; }).filter(function (x) { return x != null; });
+  return [];
+}
+function arr4(v, fill) {
+  var out = [fill, fill, fill, fill];
+  if (v && typeof v === "object")
+    for (var i = 0; i < 4; i++) if (v[i] != null) out[i] = v[i];
+  return out;
+}
+function normalize(s) {
+  if (!s || typeof s !== "object") return s || null;
+  s.players = arrOf(s.players);
+  s.order = arrOf(s.order);
+  s.results = arrOf(s.results);
+  s.chat = arrOf(s.chat);
+  s.seen = s.seen && typeof s.seen === "object" ? s.seen : {};
+  s.boards = s.boards && typeof s.boards === "object" ? s.boards : {};
+  s.turnIndex = s.turnIndex || 0;
+  Object.keys(s.boards).forEach(function (id) {
+    var b = s.boards[id];
+    if (!b) { delete s.boards[id]; return; }
+    b.cards = b.cards || {};
+    b.solution = arrOf(b.solution);
+    b.extraIds = arrOf(b.extraIds);
+    b.clues = arr4(b.clues, "");
+    b.submitted = !!b.submitted;
+  });
+  s.results.forEach(function (x) { x.correct = arr4(x.correct, false); });
+  if (s.round) {
+    var r = s.round;
+    r.pool = arrOf(r.pool);
+    r.placement = arr4(r.placement, null);
+    r.locked = arr4(r.locked, false);
+    r.attempt = r.attempt || 1;
+    r.result = r.result || null;
+    if (r.result) r.result.correct = arr4(r.result.correct, false);
+  } else {
+    s.round = null;
+  }
+  return s;
+}
+
+/* 학생 기기마다 시계가 몇 분씩 틀릴 수 있어 '자리 비움'은 서버 시계 기준으로 잰다 */
+var clockOffset = 0;
+function now() { return Date.now() + clockOffset; }
+
 function makeFirebaseNet() {
   if (!FIREBASE_CONFIG) return Promise.resolve(null);
   var base = "https://www.gstatic.com/firebasejs/" + FIREBASE_VERSION + "/";
@@ -840,13 +893,24 @@ function makeFirebaseNet() {
       if (!fb) throw new Error("firebase sdk missing");
       if (!fb.apps.length) fb.initializeApp(FIREBASE_CONFIG);
       var db = fb.database();
+      try {
+        db.ref(".info/serverTimeOffset").on("value", function (snap) { clockOffset = snap.val() || 0; });
+      } catch (e) {}
       var ref = function (c) { return db.ref("rooms/" + c); };
       return {
         label: "firebase",
-        read: function (c) { return ref(c).get().then(function (s) { return s.val() || null; }); },
+        read: function (c) { return ref(c).get().then(function (s) { return normalize(s.val()); }); },
         write: function (s) { return ref(s.code).set(s).then(function () { return true; }); },
+        /* 여러 명이 동시에 제출해도 서로 덮어쓰지 않도록 서버 트랜잭션으로 고친다 */
+        transact: function (c, fn) {
+          return ref(c).transaction(fn).then(function (res) {
+            return { committed: res.committed, value: normalize(res.snapshot.val()) };
+          });
+        },
+        /* 접속 표시는 seen 한 칸만 고친다 (방 전체를 덮어쓰지 않음) */
+        touch: function (c, id) { return ref(c).child("seen/" + id).set(now()); },
         subscribe: function (c, cb) {
-          var h = ref(c).on("value", function (snap) { cb(snap.val() || null); });
+          var h = ref(c).on("value", function (snap) { cb(normalize(snap.val())); });
           return function () { ref(c).off("value", h); };
         },
       };
@@ -993,8 +1057,18 @@ function repairState(s) {
     changed = true;
   }
   if (s.phase === "resolution") {
+    var at = s.round ? s.order.indexOf(s.round.spectatorId) : -1;
+    if (at >= 0 && at !== s.turnIndex) {
+      s.turnIndex = at;
+      changed = true;
+    }
     if (!s.round || !s.players.some(function (p) { return p.id === s.round.spectatorId; })) {
-      var i = Math.min(s.turnIndex, s.order.length - 1);
+      if (s.results.length >= s.order.length) {
+        s.phase = "end";
+        s.round = null;
+        return true;
+      }
+      var i = s.results.length;
       s.turnIndex = i;
       s.round = makeRound(s, s.order[i]);
       changed = true;
@@ -1070,6 +1144,13 @@ function stripTail(t) {
   return out;
 }
 
+/* 받침에 따라 을/를, 이/가 를 골라 붙인다 */
+function josa(w, a, b) {
+  var code = w.charCodeAt(w.length - 1) - 0xac00;
+  if (code < 0 || code >= 11172) return w + b;
+  return w + (code % 28 ? a : b);
+}
+
 /* AI 를 못 쓸 때의 기본 검사 */
 function basicJudge(pairs, clues) {
   return clues.map(function (raw, i) {
@@ -1078,12 +1159,13 @@ function basicJudge(pairs, clues) {
     if (/\s/.test(c)) return "띄어쓰기 없이 한 단어로 적어주세요.";
     for (var j = 0; j < pairs[i].length; j++) {
       var k = pairs[i][j];
-      if (c === k) return "짝에 있는 " + k + " 를 그대로 썼어요.";
-      if (c.length > 1 && (c.indexOf(k) >= 0 || k.indexOf(c) >= 0))
-        return k + " 가 들어 있는 말은 쓸 수 없어요.";
+      if (c === k) return "짝에 있는 " + josa(k, "을", "를") + " 그대로 썼어요.";
+      /* 한 글자 단어(산·시·자·배…)는 '들어 있음' 검사를 하면 시계·의자처럼 상관없는 말까지 막혀서 뺀다 */
+      if (k.length > 1 && c.length > 1 && (c.indexOf(k) >= 0 || k.indexOf(c) >= 0))
+        return josa(k, "이", "가") + " 들어 있는 말은 쓸 수 없어요.";
       var nc = stripTail(c), nk = stripTail(k);
       if (nk.length > 1 && c.length > 1 && (nc.indexOf(nk) >= 0 || nk.indexOf(nc) >= 0))
-        return k + " 에서 갈라져 나온 말 같아요.";
+        return k + "에서 갈라져 나온 말 같아요.";
     }
     return "";
   });
@@ -1128,6 +1210,14 @@ var S = {
 };
 
 var net = browserNet;
+var netReady = Promise.resolve();
+/* 방에 관한 동작은 서버 연결이 끝난 뒤에 실행한다 (느린 와이파이에서 링크로 들어올 때 등) */
+function whenNet(fn) {
+  return function () {
+    var args = arguments;
+    return netReady.then(function () { return fn.apply(null, args); });
+  };
+}
 var unsub = null;
 var stamp = null;
 var lastHTML = "";
@@ -1159,6 +1249,31 @@ function notice(t) {
 
 function commit(fn) {
   if (!net || !S.code) return Promise.resolve();
+  if (net.transact) {
+    var myId = S.me && S.me.id;
+    return net.transact(S.code, function (cur) {
+      if (!cur) return cur;   // 캐시가 비었으면 서버 값으로 다시 불린다
+      var next = fn(normalize(clone(cur)));
+      if (!next) return;      // undefined = 바꿀 것 없음(중단)
+      next = clone(next);
+      if (myId) {
+        next.seen = next.seen || {};
+        next.seen[myId] = now();
+      }
+      next.rev = (cur.rev || 0) + 1;
+      next.stamp = uid();
+      next.updatedAt = Date.now();
+      return next;
+    }).then(function (res) {
+      if (res.committed && res.value) {
+        stamp = res.value.stamp;
+        S.room = res.value;
+        render();
+      }
+    }).catch(function () {
+      notice("동기화에 실패했어요. 잠시 후 다시 시도해 주세요.");
+    });
+  }
   var attempt = 0;
   function step() {
     return net.read(S.code).then(function (cur) {
@@ -1167,7 +1282,7 @@ function commit(fn) {
       if (!next) return;
       if (S.me) {
         next.seen = next.seen || {};
-        next.seen[S.me.id] = Date.now();
+        next.seen[S.me.id] = now();
       }
       next.rev = (cur.rev || 0) + 1;
       next.stamp = uid();
@@ -1247,18 +1362,25 @@ var AWAY_MS = 60000;
 function isAway(r, id) {
   if (!r || S.mode !== "online") return false;
   var t = r.seen && r.seen[id];
-  return !t || Date.now() - t > AWAY_MS;
+  return !t || now() - t > AWAY_MS;
 }
 
 var beatTimer = null;
 function beat() {
   if (S.mode !== "online" || !S.code || !S.me || !net) return;
+  if (net.touch) {
+    var r0 = S.room, t0 = r0 && r0.seen && r0.seen[S.me.id];
+    if (!r0 || !r0.players.some(function (p) { return p.id === S.me.id; })) return;
+    if (t0 && now() - t0 < AWAY_MS / 3) return;
+    net.touch(S.code, S.me.id).catch(function () {});
+    return;
+  }
   net.read(S.code).then(function (cur) {
     if (!cur || !cur.players.some(function (p) { return p.id === S.me.id; })) return;
     var t = cur.seen && cur.seen[S.me.id];
-    if (t && Date.now() - t < AWAY_MS / 3) return;   // 방금 갱신했으면 건너뛴다
+    if (t && now() - t < AWAY_MS / 3) return;   // 방금 갱신했으면 건너뛴다
     cur.seen = cur.seen || {};
-    cur.seen[S.me.id] = Date.now();
+    cur.seen[S.me.id] = now();
     cur.stamp = uid();
     net.write(cur);
   });
@@ -1288,8 +1410,12 @@ function watch(code) {
     if (r.stamp !== stamp) {
       stamp = r.stamp;
       S.room = r;
+      if (S.picked && !(r.round && r.round.pool.indexOf(S.picked) >= 0)) S.picked = null;
       if (r.phase === "end") saveLegend();
       alertTurn(r);
+      render();
+    } else {
+      S.room = r;   // 접속 표시(seen)만 바뀐 경우 — 화면이 같으면 render 가 알아서 건너뛴다
       render();
     }
     var amHost = r.hostId === (S.me && S.me.id) || !r.players.some(function (p) { return p.id === r.hostId; });
@@ -1305,7 +1431,7 @@ function blankRoom(code, players, hostId) {
   };
 }
 
-function createRoom() {
+var createRoom = whenNet(function () {
   var person = saveMe(S.nameInput);
   var c = makeCode();
   var tryCode = function (n) {
@@ -1326,7 +1452,7 @@ function createRoom() {
     });
   };
   return tryCode(0);
-}
+});
 
 function joinRoom() {
   var c = S.codeInput.trim().toUpperCase();
@@ -1334,7 +1460,7 @@ function joinRoom() {
 }
 
 /* 방에 들어가기. 동시에 여러 명이 입장해도 덮어쓰이지 않도록 확인 후 재시도한다 */
-function enterRoom(c, withNick) {
+var enterRoom = whenNet(function (c, withNick) {
   var attempt = 0;
   function step() {
     return net.read(c).then(function (found) {
@@ -1383,7 +1509,7 @@ function enterRoom(c, withNick) {
     });
   }
   return step();
-}
+});
 
 /* 새로고침해도 하던 방으로 돌아올 수 있게 기억해 둔다 */
 var LAST_KEY = "soclover:last";
@@ -1504,7 +1630,15 @@ function screenKey() {
 }
 var lastScreen = null;
 
+var composing = false, renderPending = false;
 function render() {
+  /* 한글 조합 중에 화면을 새로 그리면 입력이 끊긴다 — 조합이 끝난 뒤 그린다 */
+  if (composing) { renderPending = true; return; }
+  try { renderNow(); } catch (e) {
+    if (window.console) console.error(e);
+  }
+}
+function renderNow() {
   var html = S.room ? viewTable() : viewHome();
   html = (S.notice ? noticeBar() : "") + html;
   if (html === lastHTML) return;
@@ -1978,9 +2112,10 @@ function viewResolution() {
       '<div class="sc-result"><p class="sc-score">' + round.result.points + "점" +
       (round.result.perfect ? "<em>첫 시도에 전부 정답</em>" : "") + "</p>" +
       '<p class="sc-dim">위 보드는 ' + esc(spec ? spec.name : "") + " 님의 실제 정답이에요.</p>" +
-      (S.mode === "local" || amSpectator
+      (S.mode === "local" || amSpectator || isAway(r, round.spectatorId)
         ? '<button class="sc-btn" data-a="next">다음 차례로</button>'
-        : '<p class="sc-wait">' + esc(spec ? spec.name : "") + " 님이 넘기기를 기다리는 중…</p>") +
+        : '<p class="sc-wait">' + esc(spec ? spec.name : "") + " 님이 넘기기를 기다리는 중…</p>" +
+          '<button class="sc-mini-btn sc-light" data-a="next">대신 넘기기</button>') +
       "</div>";
   }
   return html;
@@ -2305,9 +2440,9 @@ function submitClues() {
       return notice("규칙에 어긋나는 단서가 있어요. 고친 뒤 다시 제출해 주세요.");
     }
     var clues = S.draft.map(function (d) { return d.trim().slice(0, 14); });
-    S.draft = ["", "", "", ""];
     S.errors = ["", "", "", ""];
-    S.clueIdx = 0;
+    S.checking = true;
+    render();
     commit(function (s) {
       if (s.phase !== "clues" || !s.boards[vid] || s.boards[vid].submitted) return null;
       s.boards[vid].clues = clues;
@@ -2318,6 +2453,17 @@ function submitClues() {
         s.round = makeRound(s, s.order[0]);
       }
       return s;
+    }).then(function () {
+      S.checking = false;
+      var b = S.room && S.room.boards && S.room.boards[vid];
+      if (b && b.submitted) {
+        S.draft = ["", "", "", ""];
+        S.clueIdx = 0;
+      } else if (S.room && S.room.phase === "clues") {
+        notice("제출이 반영되지 않았어요. 적은 단서는 그대로 있으니 한 번 더 눌러주세요.");
+      }
+      lastHTML = "";
+      render();
     });
   };
 
@@ -2471,6 +2617,7 @@ var actions = {
       commit(function (s) {
         var rr = s.round;
         if (!rr || rr.result || rr.placement[slot]) return null;
+        if (rr.pool.indexOf(card) < 0) return null;
         if (rr.placement.some(function (q) { return q && q.cardId === card; })) return null;
         rr.placement[slot] = { cardId: card, rot: 0 };
         return s;
@@ -2684,7 +2831,24 @@ function bind() {
     }
   });
 
+  root.addEventListener("compositionstart", function () { composing = true; });
+  root.addEventListener("compositionend", function () {
+    composing = false;
+    if (renderPending) {
+      renderPending = false;
+      setTimeout(render, 0);
+    }
+  });
+  /* 조합 중 다른 곳을 눌러 compositionend 가 안 오는 기기 대비 */
+  root.addEventListener("focusout", function () {
+    if (composing) {
+      composing = false;
+      if (renderPending) { renderPending = false; setTimeout(render, 0); }
+    }
+  });
+
   root.addEventListener("keydown", function (e) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key !== "Enter") return;
     var kind = e.target.dataset && e.target.dataset.in;
     if (kind === "chat") actions.send();
@@ -2714,7 +2878,7 @@ function lookupRoom() {
   render();
   lookupTimer = setTimeout(function () {
     var c = S.codeInput;
-    net.read(c).then(function (r) {
+    netReady.then(function () { return net.read(c); }).then(function (r) {
       if (S.codeInput !== c) return;
       S.found = r || "none";
       render();
@@ -2731,6 +2895,15 @@ function boot() {
   S.lastRoom = readLastRoom();
   bind();
 
+  /* 서버 연결을 먼저 시작해 두고, 방 관련 동작은 모두 연결이 끝난 뒤에 한다 */
+  netReady = !FIREBASE_CONFIG
+    ? Promise.resolve()
+    : makeFirebaseNet()
+        .then(function (fb) { if (fb) { net = fb; window.__fbNet = fb; } })
+        .catch(function () {
+          notice("Firebase 에 연결하지 못했어요. 같은 브라우저 안에서만 방이 보입니다.");
+        });
+
   var invite = readInviteCode();
   if (invite) {
     try { history.replaceState(null, "", location.pathname + location.hash); } catch (e) {}
@@ -2744,15 +2917,6 @@ function boot() {
   }
 
   render();
-  if (FIREBASE_CONFIG) {
-    makeFirebaseNet()
-      .then(function (fb) {
-        if (fb) { net = fb; window.__fbNet = fb; }
-      })
-      .catch(function () {
-        notice("Firebase 에 연결하지 못했어요. 같은 브라우저 안에서만 방이 보입니다.");
-      });
-  }
 }
 boot();
 
